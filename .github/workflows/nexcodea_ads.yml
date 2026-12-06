@@ -1,9 +1,6 @@
 name: NexCodea Auto Ads
 
 on:
-  schedule:
-    # 北京时间 08:17 和 20:17 (UTC 00:17, 12:17)
-    - cron: "17 0,12 * * *"
   workflow_dispatch:
 
 jobs:
