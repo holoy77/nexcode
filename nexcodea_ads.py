@@ -1,0 +1,463 @@
+import json
+import os
+import re
+import socket
+import subprocess
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from seleniumbase import SB
+
+LOGIN_URL = "https://clientes.nexcodea.com/login"
+ADS_URL = "https://clientes.nexcodea.com/tiempo-gratis"
+PROXY_HOST = "127.0.0.1"
+PROXY_PORT = 10808
+TARGET_MINUTES = 24 * 60  # 24h = 1440 min
+MAX_ROUNDS = 55
+SHOT_DIR = Path("screenshots")
+SHOT_DIR.mkdir(exist_ok=True)
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def send_tg(text: str) -> None:
+    token = os.getenv("TG_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TG_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        payload = json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=payload, headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+    except Exception as e:
+        log(f"Telegram 通知发送失败: {e}")
+
+
+def parse_hy2_to_singbox(hy2_url: str) -> dict:
+    parsed = urllib.parse.urlparse(hy2_url.strip())
+    if parsed.scheme not in ("hysteria2", "hy2"):
+        raise ValueError(f"不支持的协议: {parsed.scheme}，请提供 hysteria2:// 或 hy2:// 链接")
+
+    password = urllib.parse.unquote(parsed.username or "")
+    if parsed.password:
+        password = f"{password}:{urllib.parse.unquote(parsed.password)}"
+
+    server = parsed.hostname
+    port = parsed.port or 443
+    qs = urllib.parse.parse_qs(parsed.query)
+
+    def get_param(key: str, default: str = "") -> str:
+        return qs.get(key, [default])[0]
+
+    sni = get_param("sni", server)
+    insecure = get_param("insecure", "0").lower() in ("1", "true", "yes")
+    obfs_type = get_param("obfs", "")
+    obfs_password = get_param("obfs-password", "")
+    alpn_raw = get_param("alpn", "")
+
+    outbound = {
+        "type": "hysteria2",
+        "tag": "proxy",
+        "server": server,
+        "server_port": int(port),
+        "password": password,
+        "tls": {
+            "enabled": True,
+            "server_name": sni,
+            "insecure": insecure,
+        },
+    }
+
+    if alpn_raw:
+        outbound["tls"]["alpn"] = [x.strip() for x in alpn_raw.split(",") if x.strip()]
+
+    if obfs_type:
+        outbound["obfs"] = {
+            "type": obfs_type,
+            "password": obfs_password,
+        }
+
+    return {
+        "log": {"level": "warn"},
+        "inbounds": [
+            {
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": PROXY_HOST,
+                "listen_port": PROXY_PORT,
+            }
+        ],
+        "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
+    }
+
+
+def start_singbox(hy2_url: str):
+    if not hy2_url:
+        log("未配置 HY2_URL，将直连运行")
+        return None
+
+    cfg = parse_hy2_to_singbox(hy2_url)
+    cfg_path = Path("singbox_config.json")
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    proc = subprocess.Popen(
+        ["sing-box", "run", "-c", str(cfg_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    for _ in range(30):
+        try:
+            with socket.create_connection((PROXY_HOST, PROXY_PORT), timeout=1):
+                log(f"sing-box 已启动并监听 {PROXY_HOST}:{PROXY_PORT}")
+                return proc
+        except OSError:
+            time.sleep(0.5)
+
+    out = ""
+    if proc.poll() is not None and proc.stdout:
+        out = proc.stdout.read()
+    raise RuntimeError(f"sing-box 启动超时或失败:\n{out}")
+
+
+def parse_cookies(raw: str) -> list:
+    raw = raw.strip()
+    if not raw:
+        return []
+    if raw.startswith("[") or raw.startswith("{"):
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        cookies = []
+        for c in data:
+            if "name" in c and "value" in c:
+                item = {
+                    "name": c["name"],
+                    "value": c["value"],
+                    "domain": c.get("domain", "clientes.nexcodea.com"),
+                    "path": c.get("path", "/"),
+                }
+                cookies.append(item)
+        return cookies
+
+    cookies = []
+    for part in raw.split(";"):
+        part = part.strip()
+        if "=" in part:
+            name, value = part.split("=", 1)
+            cookies.append(
+                {
+                    "name": name.strip(),
+                    "value": value.strip(),
+                    "domain": "clientes.nexcodea.com",
+                    "path": "/",
+                }
+            )
+    return cookies
+
+
+def save_shot(sb, name: str) -> None:
+    try:
+        sb.save_screenshot(str(SHOT_DIR / f"{name}.png"))
+    except Exception:
+        pass
+
+
+def is_logged_in(sb) -> bool:
+    url = sb.get_current_url().lower()
+    if "/login" in url:
+        return False
+    body = sb.get_text("body")
+    return "Tiempo gratis" in body or "Ver anuncio" in body or "NexCodea Cloud" in body
+
+
+def try_cookie_login(sb, cookie_raw: str) -> bool:
+    cookies = parse_cookies(cookie_raw)
+    if not cookies:
+        return False
+    log(f"尝试使用 Cookie 登录（共 {len(cookies)} 条）...")
+    sb.open(LOGIN_URL)
+    sb.sleep(2)
+    sb.driver.delete_all_cookies()
+    for c in cookies:
+        try:
+            sb.driver.add_cookie(c)
+        except Exception:
+            c_fallback = {"name": c["name"], "value": c["value"], "path": "/"}
+            try:
+                sb.driver.add_cookie(c_fallback)
+            except Exception:
+                pass
+    sb.open(ADS_URL)
+    sb.sleep(4)
+    if is_logged_in(sb):
+        log("Cookie 登录成功")
+        return True
+    log("Cookie 登录已失效，准备切换邮箱密码登录")
+    return False
+
+
+def solve_recaptcha(sb) -> bool:
+    log("正在点击 reCAPTCHA 验证框...")
+    try:
+        iframe_sel = 'iframe[src*="recaptcha/api2/anchor"], iframe[title*="reCAPTCHA"]'
+        sb.wait_for_element(iframe_sel, timeout=15)
+        sb.switch_to_frame(iframe_sel)
+        sb.wait_for_element("#recaptcha-anchor", timeout=10)
+        sb.click("#recaptcha-anchor")
+        for _ in range(20):
+            checked = sb.get_attribute("#recaptcha-anchor", "aria-checked")
+            if checked == "true":
+                log("reCAPTCHA 验证通过")
+                sb.switch_to_default_content()
+                return True
+            sb.sleep(0.5)
+        sb.switch_to_default_content()
+    except Exception as e:
+        log(f"常规点击 reCAPTCHA 异常: {e}")
+        try:
+            sb.switch_to_default_content()
+        except Exception:
+            pass
+
+    try:
+        sb.uc_gui_click_captcha()
+        sb.sleep(3)
+        return True
+    except Exception as e:
+        log(f"GUI 点击 reCAPTCHA 失败: {e}")
+        return False
+
+
+def password_login(sb, email: str, password: str) -> bool:
+    if not email or not password:
+        raise RuntimeError("未配置 NEXCODEA_EMAIL 或 NEXCODEA_PASSWORD")
+
+    log("使用邮箱密码登录...")
+    sb.driver.delete_all_cookies()
+    sb.open(LOGIN_URL)
+    sb.sleep(3)
+
+    sb.wait_for_element('input[type="email"], input[name="email"]', timeout=20)
+    sb.type('input[type="email"], input[name="email"]', email)
+    sb.type('input[type="password"], input[name="password"]', password)
+
+    try:
+        remember_sel = 'input[type="checkbox"]'
+        if sb.is_element_present(remember_sel) and not sb.is_selected(remember_sel):
+            sb.click(remember_sel)
+    except Exception:
+        pass
+
+    solve_recaptcha(sb)
+    sb.sleep(1)
+
+    login_btn = '//button[contains(., "Iniciar sesión")] | //button[@type="submit"]'
+    sb.click(login_btn)
+    sb.sleep(5)
+
+    if "/login" in sb.get_current_url().lower():
+        save_shot(sb, "login_failed")
+        return False
+
+    sb.open(ADS_URL)
+    sb.sleep(3)
+    ok = is_logged_in(sb)
+    if ok:
+        log("邮箱密码登录成功")
+    else:
+        save_shot(sb, "login_failed_after_redirect")
+    return ok
+
+
+def get_remaining_minutes(sb) -> int:
+    text = sb.get_text("body")
+    # 优先匹配页面上大字显示的时间，例如 "0 min", "30 min", "1 h 30 min", "24 h", "23h 30m"
+    patterns = [
+        r"(?m)^\s*(\d+)\s*h(?:oras?)?\s*(\d+)\s*m(?:in)?\s*$",
+        r"(?m)^\s*(\d+)\s*h(?:oras?)?\s*$",
+        r"(?m)^\s*(\d+)\s*min\s*$",
+        r"(\d+)\s*h\s*(\d+)\s*min",
+        r"(\d+)\s*min\s+restantes",
+    ]
+    for idx, pat in enumerate(patterns):
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            if idx in (0, 3):
+                return int(m.group(1)) * 60 + int(m.group(2))
+            if idx == 1:
+                return int(m.group(1)) * 60
+            return int(m.group(1))
+    return -1
+
+
+def click_first_visible(sb, xpaths: list, timeout: int = 12) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        for xp in xpaths:
+            try:
+                if sb.is_element_visible(xp):
+                    sb.click(xp)
+                    return True
+            except Exception:
+                pass
+        sb.sleep(0.5)
+    return False
+
+
+def watch_ads_loop(sb) -> str:
+    sb.open(ADS_URL)
+    sb.sleep(3)
+
+    current_min = get_remaining_minutes(sb)
+    log(f"初始剩余时长: {current_min} min")
+    if current_min >= TARGET_MINUTES:
+        return f"已满 24 小时（当前 {current_min} min），无需观看广告"
+
+    fail_streak = 0
+    success_count = 0
+
+    for round_idx in range(1, MAX_ROUNDS + 1):
+        if current_min >= TARGET_MINUTES:
+            log("已刷满 24 小时，结束任务")
+            break
+
+        log(f"--- 第 {round_idx} 轮广告（当前 {current_min} min / {TARGET_MINUTES} min）---")
+
+        # 1. 点击 Ver anuncio (+30 min)
+        ver_xpaths = [
+            '//button[contains(., "Ver anuncio")]',
+            '//a[contains(., "Ver anuncio")]',
+        ]
+        if not click_first_visible(sb, ver_xpaths, timeout=10):
+            log("未找到 'Ver anuncio' 按钮，可能已达上限或页面未加载完成")
+            save_shot(sb, f"no_ver_btn_r{round_idx}")
+            break
+
+        sb.sleep(2)
+
+        # 2. 点击 Abrir anuncio（兼容可能缺失首字母的显示）
+        orig_handles = list(sb.driver.window_handles)
+        abrir_xpaths = [
+            '//button[contains(translate(., "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "brir anuncio")]',
+            '//a[contains(translate(., "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "brir anuncio")]',
+        ]
+        if not click_first_visible(sb, abrir_xpaths, timeout=12):
+            log("未找到 'Abrir anuncio' 按钮")
+            save_shot(sb, f"no_abrir_btn_r{round_idx}")
+            fail_streak += 1
+            if fail_streak >= 5:
+                break
+            sb.open(ADS_URL)
+            sb.sleep(3)
+            continue
+
+        # 3. 关闭弹出的广告标签页并切回原页面
+        sb.sleep(2)
+        new_handles = [h for h in sb.driver.window_handles if h not in orig_handles]
+        for h in new_handles:
+            try:
+                sb.driver.switch_to.window(h)
+                sb.driver.close()
+            except Exception:
+                pass
+        sb.driver.switch_to.window(orig_handles[0])
+        log(f"已关闭 {len(new_handles)} 个弹窗标签页，等待 5 秒...")
+
+        # 4. 等待 5 秒后点击 Continuar
+        sb.sleep(5.5)
+        continuar_xpaths = [
+            '//button[contains(., "Continuar") and not(@disabled)]',
+            '//a[contains(., "Continuar")]',
+            '//button[contains(., "Continuar")]',
+        ]
+        if not click_first_visible(sb, continuar_xpaths, timeout=15):
+            log("未找到可点击的 'Continuar' 按钮")
+            save_shot(sb, f"no_continuar_r{round_idx}")
+            fail_streak += 1
+            if fail_streak >= 5:
+                break
+            sb.open(ADS_URL)
+            sb.sleep(3)
+            continue
+
+        sb.sleep(3)
+
+        # 5. 刷新页面验证时间是否增加
+        sb.open(ADS_URL)
+        sb.sleep(3)
+        new_min = get_remaining_minutes(sb)
+        log(f"刷新后剩余时长: {new_min} min（原 {current_min} min）")
+
+        if new_min > current_min:
+            success_count += 1
+            fail_streak = 0
+            current_min = new_min
+        else:
+            fail_streak += 1
+            log(f"本轮未检测到时长增加（连续失败 {fail_streak}/5）")
+            if new_min != -1:
+                current_min = new_min
+            if fail_streak >= 5:
+                save_shot(sb, f"fail_streak_r{round_idx}")
+                break
+
+    save_shot(sb, "final_state")
+    return f"NexCodea 广告任务结束：成功增加 {success_count} 次，最终时长 {current_min} min"
+
+
+def main() -> None:
+    hy2_url = os.getenv("HY2_URL", "").strip()
+    cookie_raw = os.getenv("NEXCODEA_COOKIE", "").strip()
+    email = os.getenv("NEXCODEA_EMAIL", "").strip()
+    password = os.getenv("NEXCODEA_PASSWORD", "").strip()
+
+    sb_proc = None
+    try:
+        sb_proc = start_singbox(hy2_url)
+        proxy_arg = f"{PROXY_HOST}:{PROXY_PORT}" if sb_proc else None
+
+        with SB(
+            uc=True,
+            xvfb=True,
+            proxy=proxy_arg,
+            locale_code="es",
+            page_load_strategy="normal",
+        ) as sb:
+            sb.driver.set_window_size(1366, 900)
+
+            logged_in = False
+            if cookie_raw:
+                logged_in = try_cookie_login(sb, cookie_raw)
+            if not logged_in:
+                logged_in = password_login(sb, email, password)
+
+            if not logged_in:
+                msg = "NexCodea 登录失败（Cookie 与账密均未通过），请检查截图"
+                log(msg)
+                send_tg(msg)
+                raise SystemExit(1)
+
+            summary = watch_ads_loop(sb)
+            log(summary)
+            send_tg(summary)
+    finally:
+        if sb_proc and sb_proc.poll() is None:
+            sb_proc.terminate()
+            try:
+                sb_proc.wait(timeout=5)
+            except Exception:
+                sb_proc.kill()
+
+
+if __name__ == "__main__":
+    main()
