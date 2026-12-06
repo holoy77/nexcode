@@ -8,14 +8,16 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from selenium.webdriver.common.by import By
 from seleniumbase import SB
 
 LOGIN_URL = "https://clientes.nexcodea.com/login"
 ADS_URL = "https://clientes.nexcodea.com/tiempo-gratis"
 PROXY_HOST = "127.0.0.1"
 PROXY_PORT = 10808
-TARGET_MINUTES = 24 * 60  # 24h = 1440 min
-MAX_ROUNDS = 55
+TARGET_MINUTES = 23 * 60 + 50  # 23h50m，避免倒计时卡在 23h59m 死循环
+MAX_ROUNDS = 120
+COOKIE_FILE = Path("cookies.json")
 SHOT_DIR = Path("screenshots")
 SHOT_DIR.mkdir(exist_ok=True)
 
@@ -180,6 +182,42 @@ def parse_cookies(raw: str) -> list:
     return cookies
 
 
+def load_cookies_from_file() -> list:
+    if not COOKIE_FILE.exists():
+        return []
+    try:
+        content = COOKIE_FILE.read_text(encoding="utf-8").strip()
+        return parse_cookies(content)
+    except Exception as e:
+        log(f"读取本地 {COOKIE_FILE} 失败: {e}")
+        return []
+
+
+def save_cookies(sb) -> None:
+    try:
+        raw_cookies = sb.driver.get_cookies()
+        cleaned = []
+        for c in raw_cookies:
+            if "name" in c and "value" in c:
+                item = {
+                    "name": c["name"],
+                    "value": c["value"],
+                    "domain": c.get("domain", "clientes.nexcodea.com"),
+                    "path": c.get("path", "/"),
+                }
+                if "expiry" in c:
+                    item["expiry"] = c["expiry"]
+                cleaned.append(item)
+        if cleaned:
+            COOKIE_FILE.write_text(
+                json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            has_remember = any(c["name"].startswith("remember_web") for c in cleaned)
+            log(f"已自动保存 {len(cleaned)} 条 Cookie 到 {COOKIE_FILE}（含长期登录态: {has_remember}）")
+    except Exception as e:
+        log(f"保存 Cookie 失败: {e}")
+
+
 def save_shot(sb, name: str) -> None:
     try:
         sb.save_screenshot(str(SHOT_DIR / f"{name}.png"))
@@ -195,11 +233,10 @@ def is_logged_in(sb) -> bool:
     return "Tiempo gratis" in body or "Ver anuncio" in body or "NexCodea Cloud" in body
 
 
-def try_cookie_login(sb, cookie_raw: str) -> bool:
-    cookies = parse_cookies(cookie_raw)
+def try_cookie_login(sb, cookies: list, source_name: str) -> bool:
     if not cookies:
         return False
-    log(f"尝试使用 Cookie 登录（共 {len(cookies)} 条）...")
+    log(f"尝试使用 {source_name} 登录（共 {len(cookies)} 条）...")
     try:
         sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
         sb.sleep(2)
@@ -215,12 +252,13 @@ def try_cookie_login(sb, cookie_raw: str) -> bool:
         sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
         sb.sleep(3)
         if is_logged_in(sb):
-            log("Cookie 登录成功")
+            log(f"{source_name} 登录成功")
+            save_cookies(sb)
             return True
-        log("Cookie 登录已失效，准备切换邮箱密码登录")
+        log(f"{source_name} 已失效")
         return False
     except Exception as e:
-        log(f"Cookie 登录过程异常: {e}，准备切换邮箱密码登录")
+        log(f"{source_name} 登录异常: {e}")
         return False
 
 
@@ -294,6 +332,7 @@ def password_login(sb, email: str, password: str) -> bool:
     ok = is_logged_in(sb)
     if ok:
         log("邮箱密码登录成功")
+        save_cookies(sb)
     else:
         save_shot(sb, "login_failed_after_redirect")
     return ok
@@ -319,18 +358,61 @@ def get_remaining_minutes(sb) -> int:
     return -1
 
 
-def click_first_visible(sb, xpaths: list, timeout: int = 12) -> bool:
+def click_first_visible(sb, xpaths: list, timeout: int = 10, js_fallback: bool = True) -> bool:
     end = time.time() + timeout
     while time.time() < end:
         for xp in xpaths:
             try:
-                if sb.is_element_visible(xp):
-                    sb.click(xp)
-                    return True
+                elems = sb.driver.find_elements(By.XPATH, xp)
+                for el in elems:
+                    if el.is_displayed():
+                        try:
+                            sb.driver.execute_script(
+                                "arguments[0].scrollIntoView({block: 'center'});", el
+                            )
+                            el.click()
+                            return True
+                        except Exception:
+                            if js_fallback:
+                                sb.driver.execute_script("arguments[0].click();", el)
+                                return True
             except Exception:
                 pass
-        sb.sleep(0.5)
+        sb.sleep(0.4)
     return False
+
+
+def wait_and_click_abrir(sb, ver_xpaths: list, abrir_xpaths: list, round_idx: int):
+    for attempt in range(1, 5):
+        orig_handles = list(sb.driver.window_handles)
+
+        # 若弹窗已经打开，直接点 Abrir anuncio
+        if click_first_visible(sb, abrir_xpaths, timeout=2):
+            return True, orig_handles
+
+        # 点击 Ver anuncio (+30 min) 打开弹窗
+        if not click_first_visible(sb, ver_xpaths, timeout=8):
+            log(f"未找到 'Ver anuncio' 按钮（第 {attempt}/4 次）")
+            if attempt == 4:
+                save_shot(sb, f"no_ver_btn_r{round_idx}")
+                return False, orig_handles
+            sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
+            sb.sleep(3)
+            continue
+
+        sb.sleep(1.5)
+        orig_handles = list(sb.driver.window_handles)
+        if click_first_visible(sb, abrir_xpaths, timeout=7):
+            return True, orig_handles
+
+        log(f"点击 Ver anuncio 后未弹出 'Abrir anuncio'（第 {attempt}/4 次），等待 10 秒冷却重试...")
+        sb.sleep(10)
+        if attempt == 2:
+            sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
+            sb.sleep(3)
+
+    save_shot(sb, f"no_abrir_r{round_idx}")
+    return False, list(sb.driver.window_handles)
 
 
 def watch_ads_loop(sb) -> str:
@@ -342,6 +424,21 @@ def watch_ads_loop(sb) -> str:
     if current_min >= TARGET_MINUTES:
         return f"已满 24 小时（当前 {current_min} min），无需观看广告"
 
+    ver_xpaths = [
+        '//*[self::button or self::a][contains(normalize-space(.), "Ver anuncio")]',
+    ]
+    abrir_xpaths = [
+        '//*[self::button or self::a][contains(translate(normalize-space(.), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "abrir anuncio")]',
+        '//*[self::button or self::a][contains(translate(normalize-space(.), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "brir anuncio")]',
+    ]
+    continuar_enabled_xpaths = [
+        '//button[contains(normalize-space(.), "Continuar") and not(@disabled)]',
+        '//a[contains(normalize-space(.), "Continuar") and not(@disabled)]',
+    ]
+    continuar_any_xpaths = [
+        '//*[self::button or self::a][contains(normalize-space(.), "Continuar")]',
+    ]
+
     fail_streak = 0
     success_count = 0
 
@@ -352,25 +449,8 @@ def watch_ads_loop(sb) -> str:
 
         log(f"--- 第 {round_idx} 轮广告（当前 {current_min} min / {TARGET_MINUTES} min）---")
 
-        ver_xpaths = [
-            '//button[contains(., "Ver anuncio")]',
-            '//a[contains(., "Ver anuncio")]',
-        ]
-        if not click_first_visible(sb, ver_xpaths, timeout=10):
-            log("未找到 'Ver anuncio' 按钮，可能已达上限或页面未加载完成")
-            save_shot(sb, f"no_ver_btn_r{round_idx}")
-            break
-
-        sb.sleep(2)
-
-        orig_handles = list(sb.driver.window_handles)
-        abrir_xpaths = [
-            '//button[contains(translate(., "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "brir anuncio")]',
-            '//a[contains(translate(., "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "brir anuncio")]',
-        ]
-        if not click_first_visible(sb, abrir_xpaths, timeout=12):
-            log("未找到 'Abrir anuncio' 按钮")
-            save_shot(sb, f"no_abrir_btn_r{round_idx}")
+        opened, orig_handles = wait_and_click_abrir(sb, ver_xpaths, abrir_xpaths, round_idx)
+        if not opened:
             fail_streak += 1
             if fail_streak >= 5:
                 break
@@ -378,6 +458,7 @@ def watch_ads_loop(sb) -> str:
             sb.sleep(3)
             continue
 
+        # 关闭弹出的广告标签页并切回原页面
         sb.sleep(2)
         new_handles = [h for h in sb.driver.window_handles if h not in orig_handles]
         for h in new_handles:
@@ -387,15 +468,14 @@ def watch_ads_loop(sb) -> str:
             except Exception:
                 pass
         sb.driver.switch_to.window(orig_handles[0])
-        log(f"已关闭 {len(new_handles)} 个弹窗标签页，等待 5 秒...")
+        log(f"已关闭 {len(new_handles)} 个弹窗标签页，等待 5 秒倒计时...")
 
         sb.sleep(5.5)
-        continuar_xpaths = [
-            '//button[contains(., "Continuar") and not(@disabled)]',
-            '//a[contains(., "Continuar")]',
-            '//button[contains(., "Continuar")]',
-        ]
-        if not click_first_visible(sb, continuar_xpaths, timeout=15):
+        clicked_continue = click_first_visible(sb, continuar_enabled_xpaths, timeout=12)
+        if not clicked_continue:
+            clicked_continue = click_first_visible(sb, continuar_any_xpaths, timeout=5)
+
+        if not clicked_continue:
             log("未找到可点击的 'Continuar' 按钮")
             save_shot(sb, f"no_continuar_r{round_idx}")
             fail_streak += 1
@@ -406,7 +486,6 @@ def watch_ads_loop(sb) -> str:
             continue
 
         sb.sleep(3)
-
         sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
         sb.sleep(3)
         new_min = get_remaining_minutes(sb)
@@ -416,6 +495,8 @@ def watch_ads_loop(sb) -> str:
             success_count += 1
             fail_streak = 0
             current_min = new_min
+            if current_min < TARGET_MINUTES:
+                sb.sleep(15)  # 主动等待冷却，避免下一轮点不出弹窗
         else:
             fail_streak += 1
             log(f"本轮未检测到时长增加（连续失败 {fail_streak}/5）")
@@ -425,6 +506,7 @@ def watch_ads_loop(sb) -> str:
                 save_shot(sb, f"fail_streak_r{round_idx}")
                 break
 
+    save_cookies(sb)
     save_shot(sb, "final_state")
     return f"NexCodea 广告任务结束：成功增加 {success_count} 次，最终时长 {current_min} min"
 
@@ -456,8 +538,18 @@ def main() -> None:
             page_load_strategy="normal",
         ) as sb:
             logged_in = False
-            if cookie_raw:
-                logged_in = try_cookie_login(sb, cookie_raw)
+
+            # 1. 优先使用上次自动保存的缓存 Cookie
+            cached_cookies = load_cookies_from_file()
+            if cached_cookies:
+                logged_in = try_cookie_login(sb, cached_cookies, "缓存 Cookie")
+
+            # 2. 其次尝试 Secrets 里的手动 Cookie
+            if not logged_in and cookie_raw:
+                secret_cookies = parse_cookies(cookie_raw)
+                logged_in = try_cookie_login(sb, secret_cookies, "Secret Cookie")
+
+            # 3. 均失效则回退邮箱密码登录，并自动保存新 Cookie
             if not logged_in:
                 logged_in = password_login(sb, email, password)
 
