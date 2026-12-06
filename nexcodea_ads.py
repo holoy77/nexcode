@@ -99,6 +99,19 @@ def parse_hy2_to_singbox(hy2_url: str) -> dict:
     }
 
 
+def test_proxy_connectivity() -> None:
+    proxy_url = f"http://{PROXY_HOST}:{PROXY_PORT}"
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+    )
+    try:
+        with opener.open("https://api.ipify.org", timeout=15) as resp:
+            ip = resp.read().decode("utf-8", errors="ignore").strip()
+            log(f"HY2 代理连通性正常，当前出口 IP: {ip}")
+    except Exception as e:
+        log(f"警告：HY2 代理连通性检测失败（{e}），请确认节点是否可用")
+
+
 def start_singbox(hy2_url: str):
     if not hy2_url:
         log("未配置 HY2_URL，将直连运行")
@@ -119,6 +132,7 @@ def start_singbox(hy2_url: str):
         try:
             with socket.create_connection((PROXY_HOST, PROXY_PORT), timeout=1):
                 log(f"sing-box 已启动并监听 {PROXY_HOST}:{PROXY_PORT}")
+                test_proxy_connectivity()
                 return proc
         except OSError:
             time.sleep(0.5)
@@ -140,13 +154,14 @@ def parse_cookies(raw: str) -> list:
         cookies = []
         for c in data:
             if "name" in c and "value" in c:
-                item = {
-                    "name": c["name"],
-                    "value": c["value"],
-                    "domain": c.get("domain", "clientes.nexcodea.com"),
-                    "path": c.get("path", "/"),
-                }
-                cookies.append(item)
+                cookies.append(
+                    {
+                        "name": c["name"],
+                        "value": c["value"],
+                        "domain": c.get("domain", "clientes.nexcodea.com"),
+                        "path": c.get("path", "/"),
+                    }
+                )
         return cookies
 
     cookies = []
@@ -185,25 +200,28 @@ def try_cookie_login(sb, cookie_raw: str) -> bool:
     if not cookies:
         return False
     log(f"尝试使用 Cookie 登录（共 {len(cookies)} 条）...")
-    sb.open(LOGIN_URL)
-    sb.sleep(2)
-    sb.driver.delete_all_cookies()
-    for c in cookies:
-        try:
-            sb.driver.add_cookie(c)
-        except Exception:
-            c_fallback = {"name": c["name"], "value": c["value"], "path": "/"}
+    try:
+        sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
+        sb.sleep(2)
+        sb.delete_all_cookies()
+        for c in cookies:
             try:
-                sb.driver.add_cookie(c_fallback)
+                sb.add_cookie(c)
             except Exception:
-                pass
-    sb.open(ADS_URL)
-    sb.sleep(4)
-    if is_logged_in(sb):
-        log("Cookie 登录成功")
-        return True
-    log("Cookie 登录已失效，准备切换邮箱密码登录")
-    return False
+                try:
+                    sb.add_cookie({"name": c["name"], "value": c["value"], "path": "/"})
+                except Exception:
+                    pass
+        sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
+        sb.sleep(3)
+        if is_logged_in(sb):
+            log("Cookie 登录成功")
+            return True
+        log("Cookie 登录已失效，准备切换邮箱密码登录")
+        return False
+    except Exception as e:
+        log(f"Cookie 登录过程异常: {e}，准备切换邮箱密码登录")
+        return False
 
 
 def solve_recaptcha(sb) -> bool:
@@ -243,9 +261,11 @@ def password_login(sb, email: str, password: str) -> bool:
         raise RuntimeError("未配置 NEXCODEA_EMAIL 或 NEXCODEA_PASSWORD")
 
     log("使用邮箱密码登录...")
-    sb.driver.delete_all_cookies()
-    sb.open(LOGIN_URL)
-    sb.sleep(3)
+    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
+    sb.sleep(2)
+    sb.delete_all_cookies()
+    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
+    sb.sleep(2)
 
     sb.wait_for_element('input[type="email"], input[name="email"]', timeout=20)
     sb.type('input[type="email"], input[name="email"]', email)
@@ -269,7 +289,7 @@ def password_login(sb, email: str, password: str) -> bool:
         save_shot(sb, "login_failed")
         return False
 
-    sb.open(ADS_URL)
+    sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
     sb.sleep(3)
     ok = is_logged_in(sb)
     if ok:
@@ -281,7 +301,6 @@ def password_login(sb, email: str, password: str) -> bool:
 
 def get_remaining_minutes(sb) -> int:
     text = sb.get_text("body")
-    # 优先匹配页面上大字显示的时间，例如 "0 min", "30 min", "1 h 30 min", "24 h", "23h 30m"
     patterns = [
         r"(?m)^\s*(\d+)\s*h(?:oras?)?\s*(\d+)\s*m(?:in)?\s*$",
         r"(?m)^\s*(\d+)\s*h(?:oras?)?\s*$",
@@ -315,7 +334,7 @@ def click_first_visible(sb, xpaths: list, timeout: int = 12) -> bool:
 
 
 def watch_ads_loop(sb) -> str:
-    sb.open(ADS_URL)
+    sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
     sb.sleep(3)
 
     current_min = get_remaining_minutes(sb)
@@ -333,7 +352,6 @@ def watch_ads_loop(sb) -> str:
 
         log(f"--- 第 {round_idx} 轮广告（当前 {current_min} min / {TARGET_MINUTES} min）---")
 
-        # 1. 点击 Ver anuncio (+30 min)
         ver_xpaths = [
             '//button[contains(., "Ver anuncio")]',
             '//a[contains(., "Ver anuncio")]',
@@ -345,7 +363,6 @@ def watch_ads_loop(sb) -> str:
 
         sb.sleep(2)
 
-        # 2. 点击 Abrir anuncio（兼容可能缺失首字母的显示）
         orig_handles = list(sb.driver.window_handles)
         abrir_xpaths = [
             '//button[contains(translate(., "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "brir anuncio")]',
@@ -357,11 +374,10 @@ def watch_ads_loop(sb) -> str:
             fail_streak += 1
             if fail_streak >= 5:
                 break
-            sb.open(ADS_URL)
+            sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
             sb.sleep(3)
             continue
 
-        # 3. 关闭弹出的广告标签页并切回原页面
         sb.sleep(2)
         new_handles = [h for h in sb.driver.window_handles if h not in orig_handles]
         for h in new_handles:
@@ -373,7 +389,6 @@ def watch_ads_loop(sb) -> str:
         sb.driver.switch_to.window(orig_handles[0])
         log(f"已关闭 {len(new_handles)} 个弹窗标签页，等待 5 秒...")
 
-        # 4. 等待 5 秒后点击 Continuar
         sb.sleep(5.5)
         continuar_xpaths = [
             '//button[contains(., "Continuar") and not(@disabled)]',
@@ -386,14 +401,13 @@ def watch_ads_loop(sb) -> str:
             fail_streak += 1
             if fail_streak >= 5:
                 break
-            sb.open(ADS_URL)
+            sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
             sb.sleep(3)
             continue
 
         sb.sleep(3)
 
-        # 5. 刷新页面验证时间是否增加
-        sb.open(ADS_URL)
+        sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
         sb.sleep(3)
         new_min = get_remaining_minutes(sb)
         log(f"刷新后剩余时长: {new_min} min（原 {current_min} min）")
@@ -424,17 +438,23 @@ def main() -> None:
     sb_proc = None
     try:
         sb_proc = start_singbox(hy2_url)
-        proxy_arg = f"{PROXY_HOST}:{PROXY_PORT}" if sb_proc else None
+
+        chrome_args = [
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--window-size=1366,900",
+        ]
+        if sb_proc:
+            chrome_args.append(f"--proxy-server=http://{PROXY_HOST}:{PROXY_PORT}")
 
         with SB(
             uc=True,
             xvfb=True,
-            proxy=proxy_arg,
             locale_code="es",
+            chromium_arg=",".join(chrome_args),
             page_load_strategy="normal",
         ) as sb:
-            sb.driver.set_window_size(1366, 900)
-
             logged_in = False
             if cookie_raw:
                 logged_in = try_cookie_login(sb, cookie_raw)
