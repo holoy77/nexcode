@@ -363,24 +363,52 @@ def get_remaining_minutes(sb) -> int:
     return -1
 
 
-def click_first_visible(sb, xpaths: list, timeout: int = 10, js_fallback: bool = True) -> bool:
+def close_extra_tabs(sb, main_handle: str) -> int:
+    closed = 0
+    for h in list(sb.driver.window_handles):
+        if h != main_handle:
+            try:
+                sb.driver.switch_to.window(h)
+                sb.driver.close()
+                closed += 1
+            except Exception:
+                pass
+    try:
+        sb.driver.switch_to.window(main_handle)
+    except Exception:
+        if sb.driver.window_handles:
+            sb.driver.switch_to.window(sb.driver.window_handles[0])
+    return closed
+
+
+def click_first_visible(
+    sb,
+    xpaths: list,
+    timeout: int = 10,
+    js_fallback: bool = True,
+    require_enabled: bool = False,
+) -> bool:
     end = time.time() + timeout
     while time.time() < end:
         for xp in xpaths:
             try:
                 elems = sb.driver.find_elements(By.XPATH, xp)
                 for el in elems:
-                    if el.is_displayed():
-                        try:
-                            sb.driver.execute_script(
-                                "arguments[0].scrollIntoView({block: 'center'});", el
-                            )
-                            el.click()
+                    if not el.is_displayed():
+                        continue
+                    if require_enabled:
+                        if not el.is_enabled() or el.get_attribute("disabled") is not None:
+                            continue
+                    try:
+                        sb.driver.execute_script(
+                            "arguments[0].scrollIntoView({block: 'center'});", el
+                        )
+                        el.click()
+                        return True
+                    except Exception:
+                        if js_fallback:
+                            sb.driver.execute_script("arguments[0].click();", el)
                             return True
-                        except Exception:
-                            if js_fallback:
-                                sb.driver.execute_script("arguments[0].click();", el)
-                                return True
             except Exception:
                 pass
         sb.sleep(0.4)
@@ -447,12 +475,9 @@ def watch_ads_loop(sb) -> str:
         '//*[self::button or self::a][contains(translate(normalize-space(.), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "abrir anuncio")]',
         '//*[self::button or self::a][contains(translate(normalize-space(.), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "brir anuncio")]',
     ]
-    continuar_enabled_xpaths = [
-        '//button[contains(normalize-space(.), "Continuar") and not(@disabled)]',
-        '//a[contains(normalize-space(.), "Continuar") and not(@disabled)]',
-    ]
-    continuar_any_xpaths = [
-        '//*[self::button or self::a][contains(normalize-space(.), "Continuar")]',
+    continuar_xpaths = [
+        '//button[contains(normalize-space(.), "Continuar")]',
+        '//a[contains(normalize-space(.), "Continuar")]',
     ]
 
     fail_streak = 0
@@ -466,6 +491,7 @@ def watch_ads_loop(sb) -> str:
         log(f"--- 第 {round_idx} 轮广告（当前 {current_min} min / {TARGET_MINUTES} min）---")
 
         status, orig_handles = wait_and_click_abrir(sb, ver_xpaths, abrir_xpaths, round_idx)
+        main_handle = orig_handles[0]
         if status == "locked":
             log(f"检测到按钮已锁定（当前 {current_min} min），结束任务")
             break
@@ -477,26 +503,28 @@ def watch_ads_loop(sb) -> str:
             sb.sleep(3)
             continue
 
-        # 关闭弹出的广告标签页并切回原页面
-        sb.sleep(2)
-        new_handles = [h for h in sb.driver.window_handles if h not in orig_handles]
-        for h in new_handles:
-            try:
-                sb.driver.switch_to.window(h)
-                sb.driver.close()
-            except Exception:
-                pass
-        sb.driver.switch_to.window(orig_handles[0])
-        log(f"已关闭 {len(new_handles)} 个弹窗标签页，等待 5 秒倒计时...")
+        # 等待新广告标签页弹出，但先保持开启直到倒计时结束
+        new_handles = []
+        for _ in range(10):
+            new_handles = [h for h in sb.driver.window_handles if h != main_handle]
+            if new_handles:
+                break
+            sb.sleep(0.3)
 
+        # 切回主页面观察倒计时（不关闭广告标签页）
+        sb.driver.switch_to.window(main_handle)
+        log(f"广告标签页已打开（数量: {len(new_handles)}），保持开启并等待倒计时解锁 Continuar...")
+
+        # 等待 5 秒倒计时结束并点击真正解锁的 Continuar
         sb.sleep(5.5)
-        clicked_continue = click_first_visible(sb, continuar_enabled_xpaths, timeout=12)
-        if not clicked_continue:
-            clicked_continue = click_first_visible(sb, continuar_any_xpaths, timeout=5)
+        clicked_continue = click_first_visible(
+            sb, continuar_xpaths, timeout=15, require_enabled=True
+        )
 
         if not clicked_continue:
-            log("未找到可点击的 'Continuar' 按钮")
-            save_shot(sb, f"no_continuar_r{round_idx}")
+            log("等待超时，'Continuar' 仍未解锁")
+            save_shot(sb, f"continuar_disabled_r{round_idx}")
+            close_extra_tabs(sb, main_handle)
             fail_streak += 1
             if fail_streak >= 5:
                 break
@@ -504,9 +532,10 @@ def watch_ads_loop(sb) -> str:
             sb.sleep(3)
             continue
 
-        # 冷却提速：非最后一轮时先等 22 秒过冷却再刷新，让新页面直接可点下一轮
+        # 点完 Continuar 后再关闭广告标签页
+        closed = close_extra_tabs(sb, main_handle)
         wait_sec = 3 if (current_min + 30 >= TARGET_MINUTES) else 22
-        log(f"已点击 Continuar，等待 {wait_sec} 秒后刷新验证...")
+        log(f"已点击 Continuar 并关闭 {closed} 个广告页，等待 {wait_sec} 秒后刷新验证...")
         sb.sleep(wait_sec)
 
         sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
@@ -550,6 +579,7 @@ def main() -> None:
             "--no-sandbox",
             "--disable-dev-shm-usage",
             "--disable-gpu",
+            "--disable-popup-blocking",
             "--window-size=1366,900",
         ]
         if sb_proc:
