@@ -233,6 +233,11 @@ def is_logged_in(sb) -> bool:
     return "Tiempo gratis" in body or "Ver anuncio" in body or "NexCodea Cloud" in body
 
 
+def is_locked(sb) -> bool:
+    body = sb.get_text("body")
+    return "Banco lleno" in body or "se desbloquea cuando queden" in body
+
+
 def try_cookie_login(sb, cookies: list, source_name: str) -> bool:
     if not cookies:
         return False
@@ -384,18 +389,23 @@ def click_first_visible(sb, xpaths: list, timeout: int = 10, js_fallback: bool =
 
 def wait_and_click_abrir(sb, ver_xpaths: list, abrir_xpaths: list, round_idx: int):
     for attempt in range(1, 5):
+        if is_locked(sb):
+            return "locked", list(sb.driver.window_handles)
+
         orig_handles = list(sb.driver.window_handles)
 
         # 若弹窗已经打开，直接点 Abrir anuncio
         if click_first_visible(sb, abrir_xpaths, timeout=2):
-            return True, orig_handles
+            return "ok", orig_handles
 
         # 点击 Ver anuncio (+30 min) 打开弹窗
         if not click_first_visible(sb, ver_xpaths, timeout=8):
+            if is_locked(sb):
+                return "locked", orig_handles
             log(f"未找到 'Ver anuncio' 按钮（第 {attempt}/4 次）")
             if attempt == 4:
                 save_shot(sb, f"no_ver_btn_r{round_idx}")
-                return False, orig_handles
+                return "fail", orig_handles
             sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
             sb.sleep(3)
             continue
@@ -403,16 +413,15 @@ def wait_and_click_abrir(sb, ver_xpaths: list, abrir_xpaths: list, round_idx: in
         sb.sleep(1.5)
         orig_handles = list(sb.driver.window_handles)
         if click_first_visible(sb, abrir_xpaths, timeout=7):
-            return True, orig_handles
+            return "ok", orig_handles
 
-        log(f"点击 Ver anuncio 后未弹出 'Abrir anuncio'（第 {attempt}/4 次），等待 10 秒冷却重试...")
-        sb.sleep(10)
-        if attempt == 2:
-            sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
-            sb.sleep(3)
+        log(f"点击 Ver anuncio 后未弹出 'Abrir anuncio'（第 {attempt}/4 次），等待 8 秒并刷新重试...")
+        sb.sleep(8)
+        sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
+        sb.sleep(3)
 
     save_shot(sb, f"no_abrir_r{round_idx}")
-    return False, list(sb.driver.window_handles)
+    return "fail", list(sb.driver.window_handles)
 
 
 def watch_ads_loop(sb) -> str:
@@ -421,8 +430,15 @@ def watch_ads_loop(sb) -> str:
 
     current_min = get_remaining_minutes(sb)
     log(f"初始剩余时长: {current_min} min")
+
     if current_min >= TARGET_MINUTES:
+        save_cookies(sb)
         return f"已满 24 小时（当前 {current_min} min），无需观看广告"
+
+    if is_locked(sb):
+        save_cookies(sb)
+        save_shot(sb, "locked_state")
+        return f"当前处于锁定期（剩余 {current_min} min，需 <= 300 min 解锁），直接退出"
 
     ver_xpaths = [
         '//*[self::button or self::a][contains(normalize-space(.), "Ver anuncio")]',
@@ -449,8 +465,11 @@ def watch_ads_loop(sb) -> str:
 
         log(f"--- 第 {round_idx} 轮广告（当前 {current_min} min / {TARGET_MINUTES} min）---")
 
-        opened, orig_handles = wait_and_click_abrir(sb, ver_xpaths, abrir_xpaths, round_idx)
-        if not opened:
+        status, orig_handles = wait_and_click_abrir(sb, ver_xpaths, abrir_xpaths, round_idx)
+        if status == "locked":
+            log(f"检测到按钮已锁定（当前 {current_min} min），结束任务")
+            break
+        if status != "ok":
             fail_streak += 1
             if fail_streak >= 5:
                 break
@@ -485,7 +504,11 @@ def watch_ads_loop(sb) -> str:
             sb.sleep(3)
             continue
 
-        sb.sleep(3)
+        # 冷却提速：非最后一轮时先等 22 秒过冷却再刷新，让新页面直接可点下一轮
+        wait_sec = 3 if (current_min + 30 >= TARGET_MINUTES) else 22
+        log(f"已点击 Continuar，等待 {wait_sec} 秒后刷新验证...")
+        sb.sleep(wait_sec)
+
         sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
         sb.sleep(3)
         new_min = get_remaining_minutes(sb)
@@ -495,8 +518,6 @@ def watch_ads_loop(sb) -> str:
             success_count += 1
             fail_streak = 0
             current_min = new_min
-            if current_min < TARGET_MINUTES:
-                sb.sleep(15)  # 主动等待冷却，避免下一轮点不出弹窗
         else:
             fail_streak += 1
             log(f"本轮未检测到时长增加（连续失败 {fail_streak}/5）")
@@ -505,6 +526,10 @@ def watch_ads_loop(sb) -> str:
             if fail_streak >= 5:
                 save_shot(sb, f"fail_streak_r{round_idx}")
                 break
+
+        if is_locked(sb):
+            log("已达到 24 小时上限并进入锁定期，结束任务")
+            break
 
     save_cookies(sb)
     save_shot(sb, "final_state")
