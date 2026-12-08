@@ -484,7 +484,7 @@ def watch_ads_loop(sb, used_cookie_login: bool) -> str:
     if is_locked(sb):
         save_cookies(sb)
         save_shot(sb, "locked_state")
-        return f"当前处于锁定期（剩余 {current_min} min，需 <= 300 min 解锁），直接退出"
+        return f"当前处于锁定期（剩余 {current_min} min，需 <= 720 min 解锁），直接退出"
 
     ver_xpaths = [
         '//*[self::button or self::a][contains(normalize-space(.), "Ver anuncio")]',
