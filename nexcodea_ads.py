@@ -152,7 +152,6 @@ def dedupe_cookies(cookies: list) -> list:
         value = c.get("value", "")
         if not name or not value:
             continue
-        # 同名优先保留不带前导点的 host-only cookie
         domain = c.get("domain", "")
         if name not in by_name or not domain.startswith("."):
             by_name[name] = {
@@ -222,7 +221,23 @@ def is_logged_in(sb) -> bool:
     return "Tiempo gratis" in body or "Ver anuncio" in body or "NexCodea Cloud" in body
 
 
+def has_ver_button(sb) -> bool:
+    try:
+        elems = sb.driver.find_elements(
+            By.XPATH,
+            '//*[self::button or self::a][contains(normalize-space(.), "Ver anuncio")]',
+        )
+        for el in elems:
+            if el.is_displayed() and el.is_enabled() and el.get_attribute("disabled") is None:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def is_locked(sb) -> bool:
+    if has_ver_button(sb):
+        return False
     body = sb.get_text("body")
     return "Banco lleno" in body or "se desbloquea cuando queden" in body
 
@@ -232,7 +247,6 @@ def try_cookie_login(sb, cookies: list, source_name: str) -> bool:
     if not cookies:
         return False
 
-    # 优先仅注入 remember_web_*，让 Laravel 自动签发全新 session 和 XSRF-TOKEN，彻底避免 CSRF 419
     remember_only = [c for c in cookies if c["name"].startswith("remember_web")]
     to_inject = remember_only if remember_only else cookies
     log(f"尝试使用 {source_name} 登录（注入 {len(to_inject)} 条）...")
@@ -242,7 +256,6 @@ def try_cookie_login(sb, cookies: list, source_name: str) -> bool:
         sb.sleep(2)
         sb.delete_all_cookies()
         for c in to_inject:
-            # 不传 domain，确保创建 host-only Cookie，不产生重复条目
             sb.add_cookie({"name": c["name"], "value": c["value"], "path": "/"})
         sb.uc_open_with_reconnect(ADS_URL, reconnect_time=4)
         sb.sleep(3)
@@ -406,7 +419,6 @@ def click_first_visible(
 
 
 def wait_modal_ready(sb, timeout: int = 8) -> str:
-    """等待弹窗内的广告链接加载完成，返回 'ready' / 'ad_error' / 'timeout'"""
     end = time.time() + timeout
     while time.time() < end:
         try:
@@ -435,7 +447,7 @@ def wait_and_click_abrir(sb, ver_xpaths: list, abrir_xpaths: list, round_idx: in
         if is_locked(sb):
             return "locked", list(sb.driver.window_handles)
 
-        if not click_first_visible(sb, ver_xpaths, timeout=8):
+        if not click_first_visible(sb, ver_xpaths, timeout=8, require_enabled=True):
             if is_locked(sb):
                 return "locked", list(sb.driver.window_handles)
             log(f"未找到 'Ver anuncio' 按钮（第 {attempt}/4 次）")
@@ -484,7 +496,7 @@ def watch_ads_loop(sb, used_cookie_login: bool) -> str:
     if is_locked(sb):
         save_cookies(sb)
         save_shot(sb, "locked_state")
-        return f"当前处于锁定期（剩余 {current_min} min，需 <= 120 min 解锁），直接退出"
+        return f"当前处于锁定期（剩余 {current_min} min，按钮未解锁），直接退出"
 
     ver_xpaths = [
         '//*[self::button or self::a][contains(normalize-space(.), "Ver anuncio")]',
@@ -533,7 +545,6 @@ def watch_ads_loop(sb, used_cookie_login: bool) -> str:
             sb.sleep(3)
             continue
 
-        # 等待新广告标签页弹出，保持开启直到倒计时结束
         new_handles = []
         for _ in range(12):
             new_handles = [h for h in sb.driver.window_handles if h != main_handle]
